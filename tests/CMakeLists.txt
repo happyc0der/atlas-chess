@@ -41,6 +41,16 @@ foreach(case IN ITEMS window_under_dummy_driver mod_plays_in_a_window)
         LABELS "display;integration" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 endforeach()
 
+# On a real graphics device: a frame drawn, and clicks landing on their squares. Labelled gpu,
+# so the hosted lanes, which have no device, leave them out; the -gpu test presets run them.
+foreach(case IN ITEMS frame_is_drawn click_lands_on_its_square)
+    add_test(NAME "chess_${case}"
+             COMMAND "${Python3_EXECUTABLE}" "${_chess_checks}"
+                     --binary "$<TARGET_FILE:atlas_chess>" --case "${case}")
+    set_tests_properties("chess_${case}" PROPERTIES
+        LABELS "gpu;integration" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+endforeach()
+
 # The piece sheet against its generator, byte for byte: the PNG carries no compressed data.
 add_test(NAME chess_textures_current
          COMMAND "${Python3_EXECUTABLE}"

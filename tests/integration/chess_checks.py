@@ -318,6 +318,149 @@ def check_mod_plays_in_a_window(binary: str) -> None:
     expect_contains(text, "shutdown", "the program shut down in order")
 
 
+# ---------------------------------------------------------------- cases that need a real device
+#
+# Labelled `gpu`, so the hosted lanes leave them out; they run under the -gpu test presets on the
+# Mac and on a Windows machine with a GPU, and on llvmpipe in CI (tools/ci/linux_gpu.sh). With no
+# device chess stops at "creating the graphics device" and the case fails, which in a GPU run is
+# what a skip should be: CTest counts a skipped test as passed.
+
+# The board's framing, independent of the code under test: an 8-unit board centred on (4, 4),
+# zoomed to the window's smaller side over 8 * 1.08 (src/main.cpp, frame_board), rank 8 at the top.
+BOARD_FIT = 8 * 1.08
+
+
+def window_line(text: str) -> dict[str, float]:
+    """The window's sizes and scales, as the platform logged them when the window opened."""
+    match = re.search(r"logical=(\d+)x(\d+) pixels=(\d+)x(\d+) scale=([\d.]+)"
+                      r"(?: interface=([\d.]+))?", text)
+    if not match:
+        raise CheckFailed(f"no window line in the log\n{text}")
+    logical_w, logical_h, pixels_w, pixels_h = (int(match.group(i)) for i in range(1, 5))
+    return {"logical_w": logical_w, "logical_h": logical_h, "pixels_w": pixels_w,
+            "pixels_h": pixels_h, "scale": float(match.group(5)),
+            "interface": float(match.group(6)) if match.group(6) else 1.0}
+
+
+def square_under(point: tuple[float, float], window: dict[str, float],
+                 ratio: tuple[float, float]) -> str | None:
+    """The square a logical point lands on, converting it to pixels by `ratio`."""
+    width, height = window["pixels_w"], window["pixels_h"]
+    zoom = min(width, height) / BOARD_FIT
+    world_x = 4 + (point[0] * ratio[0] - width / 2) / zoom
+    world_y = 4 + (point[1] * ratio[1] - height / 2) / zoom
+    if not (0 <= world_x < 8 and 0 <= world_y < 8):
+        return None
+    return "abcdefgh"[int(world_x)] + str(8 - int(world_y))
+
+
+def read_ppm(path: Path) -> tuple[int, int, bytes]:
+    data = path.read_bytes()
+    magic, size, depth, pixels = data.split(b"\n", 3)
+    if magic != b"P6" or depth != b"255":
+        raise CheckFailed(f"{path} is not an 8-bit P6 image")
+    width, height = (int(n) for n in size.split())
+    return width, height, pixels
+
+
+def square_sample(image: tuple[int, int, bytes], file: int, row: int) -> tuple[float, float]:
+    """Mean luminance over the middle of a square, and its spread: an empty square is flat."""
+    width, height, pixels = image
+    zoom = min(width, height) / BOARD_FIT
+    x0, x1 = (int(width / 2 + (file + f - 4) * zoom) for f in (0.3, 0.7))
+    y0, y1 = (int(height / 2 + (row + f - 4) * zoom) for f in (0.3, 0.7))
+    values = []
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = (y * width + x) * 3
+            values.append(0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2])
+    return sum(values) / len(values), max(values) - min(values)
+
+
+def check_frame_is_drawn(binary: str) -> None:
+    """A real device draws the opening position: checked by comparing the frame with itself.
+
+    Colours are compared with each other rather than with numbers, because the swapchain's format
+    differs between backends. Empty squares of one colour alike and flat, light unlike dark, the
+    margin unlike both, occupied squares not flat, and white's pieces brighter than black's, which
+    a capture upside down would get wrong. Every sample is on the board, away from the panel.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        shot = Path(scratch) / "chess.ppm"
+        result = run(binary, ["--frames", "20", "--screenshot", str(shot)])
+        expect_exit(result, 0, "a frame drawn on a real device")
+        text = output_of(result)
+        backend = re.search(r"graphics device ready: backend=(\w+)", text)
+        if not backend:
+            raise CheckFailed(f"no graphics device was created\n{text}")
+        window = window_line(text)
+        image = read_ppm(shot)
+    if image[:2] != (window["pixels_w"], window["pixels_h"]):
+        raise CheckFailed(f"the screenshot is {image[0]}x{image[1]}, the window "
+                          f"{window['pixels_w']:.0f}x{window['pixels_h']:.0f} pixels")
+
+    samples = {(f, r): square_sample(image, f, r) for f in range(8) for r in range(8)}
+    empty = [(f, r) for f in range(8) for r in range(2, 6)]
+    light = [samples[k][0] for k in empty if (k[0] + k[1]) % 2 == 0]
+    dark = [samples[k][0] for k in empty if (k[0] + k[1]) % 2 == 1]
+    if any(samples[k][1] > 4 for k in empty):
+        raise CheckFailed("an empty square is not flat: something is drawn where nothing stands")
+    if max(light) - min(light) > 4 or max(dark) - min(dark) > 4:
+        raise CheckFailed(f"empty squares of one colour differ: light {light}, dark {dark}")
+    if abs(light[0] - dark[0]) < 30:
+        raise CheckFailed(f"light squares ({light[0]:.0f}) and dark ({dark[0]:.0f}) look alike")
+    width, height, pixels = image
+    corner = (3 * width + width // 2) * 3
+    margin = 0.2126 * pixels[corner] + 0.7152 * pixels[corner + 1] + 0.0722 * pixels[corner + 2]
+    if min(abs(margin - light[0]), abs(margin - dark[0])) < 30:
+        raise CheckFailed(f"the margin ({margin:.0f}) looks like a square")
+    occupied = [(f, r) for f in range(8) for r in (0, 1, 6, 7)]
+    if any(samples[k][1] < 60 for k in occupied):
+        raise CheckFailed("a square that holds a piece in the opening position is flat")
+    white = sum(samples[(f, r)][0] for f in range(8) for r in (6, 7)) / 16
+    black = sum(samples[(f, r)][0] for f in range(8) for r in (0, 1)) / 16
+    if white < black + 30:
+        raise CheckFailed(f"white's pieces ({white:.0f}) are not brighter than black's "
+                          f"({black:.0f}): the board is upside down or the pieces swapped")
+
+
+# g1, then f3: the centres of the two squares in a 1280x720 window, in logical units. A point's
+# square does not depend on the pixel ratio, because the board is framed in pixels and a point
+# scales with them, so these hold on any display that gives the window those logical sizes.
+CLICK_POINTS = ((848.0, 652.0), (765.0, 485.0))
+CLICK_SQUARES = ("g1", "f3")
+
+
+def check_click_lands_on_its_square(binary: str) -> None:
+    """A click at a logical point lands on the square under it, on a real device.
+
+    The expected squares are computed here from the window's true ratio of pixels to logical
+    units, `pixels=` over `logical=`, never from `scale=`, which is display_scale() itself and
+    would cancel the very bug this exists for (atlas-engine M28: on a display scaled to 150% or
+    175% it returned the scaling, and a click landed that many times too far). Where the window
+    reports an interface scaling, the case also shows that converting by it would miss g1.
+    """
+    points = ",".join(f"{x:.0f},{y:.0f}" for x, y in CLICK_POINTS)
+    result = run(binary, ["--frames", "12", "--clicks", points])
+    text = output_of(result)
+    expect_exit(result, 0, "two clicks on a real device")
+    window = window_line(text)
+    if (window["logical_w"], window["logical_h"]) != (1280, 720):
+        raise CheckFailed(f"the points are chosen for a 1280x720 window, and this one is "
+                          f"{window['logical_w']:.0f}x{window['logical_h']:.0f}")
+    ratio = (window["pixels_w"] / window["logical_w"], window["pixels_h"] / window["logical_h"])
+    expected = tuple(square_under(point, window, ratio) for point in CLICK_POINTS)
+    if expected != CLICK_SQUARES:
+        raise CheckFailed(f"the case's own arithmetic puts the clicks on {expected}, not "
+                          f"{CLICK_SQUARES}: the points or the framing above are wrong")
+    if window["interface"] != 1.0:
+        scaled = (window["interface"],) * 2
+        if square_under(CLICK_POINTS[0], window, scaled) is not None:
+            raise CheckFailed("converting by the interface scaling would also find the board, "
+                              "so this display cannot tell the two scales apart")
+    expect_contains(text, "ply 1: g1f3", "the two clicks played g1f3")
+
+
 CASES = {
     "version": check_version,
     "help": check_help,
@@ -338,6 +481,8 @@ CASES = {
     "mod_answers_a_person": check_mod_answers_a_person,
     "mod_options_are_checked": check_mod_options_are_checked,
     "mod_plays_in_a_window": check_mod_plays_in_a_window,
+    "frame_is_drawn": check_frame_is_drawn,
+    "click_lands_on_its_square": check_click_lands_on_its_square,
 }
 
 

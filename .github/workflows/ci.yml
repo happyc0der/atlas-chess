@@ -254,3 +254,57 @@ jobs:
         env:
           ATLAS_CLANG_TIDY: /usr/bin/clang-tidy-23
         run: ./tools/tidy.sh linux-clang-debug
+
+  # chess's gpu-labelled cases on Mesa's llvmpipe, under a virtual X server, at one pixel a unit
+  # and again on a desktop scaled to 175% (M32). Hosted runners have no graphics device, so the
+  # lanes above leave these cases out. The SDK is the one the Linux Debug lane cached for the pin.
+  gpu:
+    name: GPU cases on llvmpipe
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: chess
+
+      - name: Read the pinned engine
+        run: echo "ATLAS_REF=$(tr -d '[:space:]' < chess/atlas.ref)" >> "$GITHUB_ENV"
+
+      # Only the engine's CI scripts, for its lists of Linux and software-GPU prerequisites.
+      - uses: actions/checkout@v4
+        with:
+          repository: happyc0der/atlas-engine
+          ref: ${{ env.ATLAS_REF }}
+          path: atlas
+          sparse-checkout: tools/ci
+
+      - name: Install Linux and software-GPU prerequisites
+        run: |
+          bash atlas/tools/ci/linux_deps.sh
+          bash atlas/tools/ci/linux_gpu_deps.sh
+
+      - name: Restore the Atlas SDK
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            atlas/build/linux-clang-debug/install
+            atlas/build/linux-clang-debug/vcpkg_installed
+          key: atlas-sdk-linux-clang-debug-${{ env.ATLAS_REF }}
+          fail-on-cache-miss: true
+
+      - name: Point at the SDK
+        run: |
+          sdk="${GITHUB_WORKSPACE}/atlas/build/linux-clang-debug"
+          echo "ATLAS_PREFIX=${sdk}/install" >> "$GITHUB_ENV"
+          echo "ATLAS_DEPS=${sdk}/vcpkg_installed/x64-linux" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: chess
+        run: |
+          cmake --preset linux-clang-debug
+          cmake --build --preset linux-clang-debug
+
+      - name: GPU cases on a software rasteriser
+        working-directory: chess
+        run: bash tools/ci/linux_gpu.sh linux-clang-debug

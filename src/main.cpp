@@ -53,13 +53,16 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -105,9 +108,79 @@ struct Options {
     std::string_view mod;
     std::string_view mods_dir = "assets/mods";
     atlas::chess::Seat mod_seat = atlas::chess::Seat::Black;
+    /// --clicks: left clicks at these points, in the window's logical units, from the third frame.
+    std::vector<atlas::platform::Point2D> clicks;
 
     [[nodiscard]] bool networked() const noexcept { return listen || !connect.empty(); }
 };
+
+/// The frame the first scripted click begins on. The first frames are the window settling and the
+/// overlay's first layout; a click before that would test the start-up rather than the board.
+constexpr std::uint64_t kFirstClickFrame = 3;
+
+/// The frames a run needs for every scripted click to have been pressed: click k is a pointer move
+/// on frame 3 + 2k and a press on the frame after.
+[[nodiscard]] constexpr std::uint64_t frames_for_clicks(std::size_t clicks) noexcept {
+    return kFirstClickFrame + (2 * static_cast<std::uint64_t>(clicks)) - 1;
+}
+
+/// "X1,Y1,X2,Y2,...": pairs of non-negative numbers, in the window's logical units.
+[[nodiscard]] atlas::Result<std::vector<atlas::platform::Point2D>>
+parse_clicks(std::string_view text) {
+    const auto refuse = [&] {
+        return std::unexpected(atlas::Error(
+            atlas::ErrorCode::InvalidArgument,
+            std::format("--clicks wants X,Y pairs in logical window units, got '{}'", text)));
+    };
+    std::vector<float> numbers;
+    std::string_view rest = text;
+    while (true) {
+        const auto comma = rest.find(',');
+        const std::string field{rest.substr(0, comma)};
+        char* end = nullptr;
+        const float value = std::strtof(field.c_str(), &end);
+        if (field.empty() || end != field.c_str() + field.size() || !std::isfinite(value) ||
+            value < 0.0F) {
+            return refuse();
+        }
+        numbers.push_back(value);
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        rest = rest.substr(comma + 1);
+    }
+    if (numbers.size() % 2 != 0) {
+        return refuse();
+    }
+    std::vector<atlas::platform::Point2D> points;
+    for (std::size_t i = 0; i < numbers.size(); i += 2) {
+        points.push_back({.x = numbers[i], .y = numbers[i + 1]});
+    }
+    return points;
+}
+
+/// What --clicks adds to frame `frame`'s events: click k is a pointer move on frame 3 + 2k, then a
+/// move, a press and a release at the same point on the frame after. A move first, because the
+/// overlay decides whether a press is its own from the last move it saw; without one, a real
+/// pointer resting over a panel would take a scripted press meant for the board.
+void append_scripted_clicks(std::span<const atlas::platform::Point2D> clicks, std::uint64_t frame,
+                            std::vector<atlas::platform::Event>& events) {
+    if (frame < kFirstClickFrame) {
+        return;
+    }
+    const std::uint64_t step = frame - kFirstClickFrame;
+    if (step / 2 >= clicks.size()) {
+        return;
+    }
+    const atlas::platform::Point2D point = clicks[step / 2];
+    events.emplace_back(atlas::platform::MouseMoved{.position = point});
+    if (step % 2 == 1) {
+        events.emplace_back(atlas::platform::MouseButtonPressed{
+            .button = atlas::platform::MouseButton::Left, .position = point});
+        events.emplace_back(atlas::platform::MouseButtonReleased{
+            .button = atlas::platform::MouseButton::Left, .position = point});
+    }
+}
 
 void print_usage() {
     std::printf(R"(atlas_chess — chess on the Atlas engine
@@ -124,6 +197,8 @@ Usage: atlas_chess [options]
   --video-driver NAME    SDL video driver, e.g. dummy.
   --no-render            Open a window but create no graphics device.
   --screenshot PATH      Write the last frame to PATH as a PPM image.
+  --clicks X,Y[,X,Y...]  Left-click these points, in the window's logical units, one every
+                         two frames from the third; for the tests that need a real device.
   --assets-dir PATH      Directory to mount as the asset root. Default: assets/source.
   --engine-data-dir PATH The engine's own data, laid out as an installed Atlas's share/atlas:
                          PATH/shaders and PATH/strings. Default: set when this was built,
@@ -254,6 +329,25 @@ struct EngineData {
         return std::unexpected(
             atlas::Error(atlas::ErrorCode::InvalidArgument,
                          "the mod plays both sides, so --moves has nobody to play them"));
+    }
+    if (const auto clicks = args.value_or("clicks", std::string_view{}); !clicks.empty()) {
+        auto points = parse_clicks(clicks);
+        if (!points) {
+            return std::unexpected(std::move(points).error());
+        }
+        options.clicks = std::move(*points);
+        if (options.headless || options.networked()) {
+            return std::unexpected(atlas::Error(atlas::ErrorCode::InvalidArgument,
+                                                "--clicks needs a local game in a window"));
+        }
+        const std::uint64_t needed = frames_for_clicks(options.clicks.size());
+        if (options.max_frames != 0 && options.max_frames < needed) {
+            return std::unexpected(atlas::Error(
+                atlas::ErrorCode::InvalidArgument,
+                std::format("--clicks with {} point(s) needs --frames {} or more, so the last is "
+                            "pressed",
+                            options.clicks.size(), needed)));
+        }
     }
     if (auto status = args.reject_unknown(); !status) {
         return std::unexpected(status.error());
@@ -1087,6 +1181,8 @@ void frame_board(atlas::math::OrthoCamera& camera, float width, float height) {
     std::uint64_t frame_index = 0;
     bool quit = false;
     bool captured = false;
+    // A frame's events with --clicks' added, reused so a steady frame allocates nothing.
+    std::vector<atlas::platform::Event> frame_events;
 
     while (!quit) {
         ATLAS_ZONE_NAMED("frame");
@@ -1096,7 +1192,13 @@ void frame_board(atlas::math::OrthoCamera& camera, float width, float height) {
         frame_board(camera, static_cast<float>(size.width), static_cast<float>(size.height));
 
         std::optional<atlas::chess::Move> chosen;
-        for (const auto& event : platform->pump()) {
+        std::span<const atlas::platform::Event> events = platform->pump();
+        if (!options.clicks.empty()) {
+            frame_events.assign(events.begin(), events.end());
+            append_scripted_clicks(options.clicks, frame_index, frame_events);
+            events = frame_events;
+        }
+        for (const auto& event : events) {
             // The panel sees every event first: a click on it must not also land on the board.
             if (overlay.has_value() && overlay->handle_event(event)) {
                 continue;
@@ -1129,7 +1231,11 @@ void frame_board(atlas::math::OrthoCamera& camera, float width, float height) {
                 const float scale = window->display_scale();
                 const auto world = camera.screen_to_world(
                     {.x = click->position.x * scale, .y = click->position.y * scale});
-                if (const auto square = layout.square_at(world)) {
+                const auto square = layout.square_at(world);
+                ATLAS_LOG_INFO(kApp, "click at ({:.0f}, {:.0f}) is {}", click->position.x,
+                               click->position.y,
+                               square ? atlas::chess::square_name(*square) : "off the board");
+                if (square) {
                     chosen = selection.click(game, *square);
                 } else {
                     selection.clear();

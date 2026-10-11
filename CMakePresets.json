@@ -50,12 +50,21 @@
     { "name": "windows-msvc-release", "configurePreset": "windows-msvc-release" }
   ],
   "testPresets": [
-    { "name": "_base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } },
+    { "name": "_base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" },
+      "filter": { "exclude": { "label": "gpu" } } },
+    { "name": "_test_gpu", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" },
+      "environment": { "MTL_DEBUG_LAYER": "1", "MTL_SHADER_VALIDATION": "1" } },
+    { "name": "_test_gpu_vulkan", "hidden": true, "inherits": "_test_gpu",
+      "environment": { "VK_LOADER_LAYERS_DISABLE": "~implicit~" } },
     { "name": "macos-debug", "inherits": "_base", "configurePreset": "macos-debug" },
     { "name": "macos-release", "inherits": "_base", "configurePreset": "macos-release" },
     { "name": "linux-clang-debug", "inherits": "_base", "configurePreset": "linux-clang-debug" },
     { "name": "linux-clang-release", "inherits": "_base", "configurePreset": "linux-clang-release" },
     { "name": "windows-msvc-debug", "inherits": "_base", "configurePreset": "windows-msvc-debug" },
-    { "name": "windows-msvc-release", "inherits": "_base", "configurePreset": "windows-msvc-release" }
+    { "name": "windows-msvc-release", "inherits": "_base", "configurePreset": "windows-msvc-release" },
+    { "name": "macos-debug-gpu", "inherits": "_test_gpu", "configurePreset": "macos-debug" },
+    { "name": "linux-clang-debug-gpu", "inherits": "_test_gpu_vulkan", "configurePreset": "linux-clang-debug" },
+    { "name": "windows-msvc-debug-gpu", "inherits": "_test_gpu_vulkan", "configurePreset": "windows-msvc-debug" },
+    { "name": "windows-msvc-release-gpu", "inherits": "_test_gpu_vulkan", "configurePreset": "windows-msvc-release" }
   ]
 }
