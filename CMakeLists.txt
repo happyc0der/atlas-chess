@@ -29,7 +29,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # modules under Ninja with clang and needs clang-scan-deps to do it (ADR-0024 D9).
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-find_package(Atlas 0.27 REQUIRED COMPONENTS app)
+find_package(Atlas 0.32 REQUIRED COMPONENTS app)
 message(STATUS "atlas-chess: Atlas ${Atlas_VERSION} from ${Atlas_DIR}")
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
